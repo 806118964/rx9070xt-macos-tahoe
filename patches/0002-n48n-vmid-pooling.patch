@@ -1,0 +1,351 @@
+diff --git a/src/compute.cpp b/src/compute.cpp
+index e9d139f..e668332 100644
+--- a/src/compute.cpp
++++ b/src/compute.cpp
+@@ -759,6 +759,12 @@ void RDNA4Compute::runStages() {
+ 		vmOpInProbe = false;
+ 		vmSurveyClientDone = false; }
+ 	vmShared = requestedVmShared();
++	{
++		uint32_t pooled = 0;
++		// rdna4-n48n-pooled=1: sessions borrow an address space only while they have work. rdna4-vmshared=2 pins from
++		// vmPool per burst too, so the session is not tied to one of the eight static IDs.
++		n48nPooled = Trial::bootArg("rdna4-n48n-pooled", pooled) && pooled != 0;
++	}
+ 	bootQueueLive = false;
+ 	gcSnapValid = false;
+ 	gcWake(0xffffffffu);
+diff --git a/src/compute.hpp b/src/compute.hpp
+index df7ccc1..a454a66 100644
+--- a/src/compute.hpp
++++ b/src/compute.hpp
+@@ -1041,11 +1041,20 @@ public:
+ private:
+ 	friend struct N48nBackend;
+ 	struct N48nState;
+-	// ponytail: 3, as each pins an address space of the 8 the desktop's clients share (rdna4-vmshared=2); more if that proves roomy.
+-	static constexpr uint32_t kN48nSessions = 3;
++	// 6, from the 8 address spaces the desktop's clients share (rdna4-vmshared=2): the native
++	// desktop keeps a couple for WindowServer, the rest serve concurrent decoders, whose VT XPC
++	// processes each hold a session for as long as they live.
++	static constexpr uint32_t kN48nSessions = 6;
+ 	N48nState *n48n[kN48nSessions] {};
+ 	uint32_t   n48nRingDwords { 0 };   // what all of them have on the graphics ring (N48nBackend::submit)
++	// rdna4-n48n-pooled=1: a session binds an address space only while it has work. The 8 pool VMIDs are then
++	// lent to the active sessions and taken back from idle ones, so a resident VT XPC no longer owns one for life.
++	bool       n48nPooled { false };
+ 	N48nState *n48nOf(const void *owner) const;
++	bool n48nBind(N48nState *s);       // an address space for this session, stealing one from an idle session if need be
++	void n48nUnbind(N48nState *s);     // give it back (the session's tables stay)
++	bool n48nIdle(N48nState *s);       // no work on any queue and none in flight
++	void n48nIdleRelease(N48nState *s);   // unbind when idle (rdna4-n48n-pooled)
+ 	void n48nReleaseVmid(N48nState *s);
+ 	void     n48nDiscard();        // the card lost its memory under the clients (sleep): forget them, write nothing
+ 	void     n48nResume();         // the heaps kept across a sleep: each client's address space set up again
+diff --git a/src/n48n.hpp b/src/n48n.hpp
+index 0e0febf..b4afaf6 100644
+--- a/src/n48n.hpp
++++ b/src/n48n.hpp
+@@ -116,6 +116,8 @@ class Client {
+ public:
+ 	// A fresh, empty address space. `vmid` and `build` are only reported back.
+ 	bool open(const Backend &backend, uint32_t vmid, uint32_t build, uint32_t gcVersion);
++	// The address space this client reports (rdna4-n48n-pooled lends it per burst of work; 0 between bursts).
++	void bind(uint32_t id) { vmid = id; }
+ 	// Waits for the client's work on the queue (until it finished or counts as lost). False if it is lost.
+ 	bool quiesce();
+ 	// One look at the client's work, for a caller that waits with its own lock released between looks: kSuccess when all of it
+diff --git a/src/n48nkext.cpp b/src/n48nkext.cpp
+index dbe206f..0ba43bc 100644
+--- a/src/n48nkext.cpp
++++ b/src/n48nkext.cpp
+@@ -134,7 +134,8 @@ constexpr uint32_t kViews = N48N_MAX_BOS;
+ struct RDNA4Compute::N48nState {
+ 	RDNA4Compute *compute;
+ 	const void  *owner;
+-	uint32_t     vmid;           // its address space: the lowest of 8 to 15 no client of the runtime holds (vmidUsed)
++	uint32_t     vmid;           // its address space: the lowest of 8 to 15 no client of the runtime holds (vmidUsed); 0 while unbound (rdna4-n48n-pooled)
++	uint64_t     lastUse;        // mach_absolute_time of the last submission, to pick the idlest session when all spaces are lent
+ 	uint64_t     copyTestPage;   // pool offset of the copy test's command page; 0 until the first test
+ 	uint64_t     fencePage;      // pool offset of the dword the graphics queue reports finished work in
+ 	uint32_t     ringDwords;     // what this client has on the graphics ring (part of n48nRingDwords), its submissions not yet finished
+@@ -244,6 +245,8 @@ struct N48nBackend {
+ 	static void flush(void *context) {
+ 		RDNA4Compute &c = of(context);
+ 		c.flushHdp();
++		if (!me(context).vmid)
++			return;   // unbound (rdna4-n48n-pooled): no translation of these tables is cached anywhere yet
+ 		(void)c.vmInvalidate(me(context).vmid, "vulkan client");
+ 		if (c.vcnReady)
+ 			(void)c.mmHubFlush(me(context).vmid);   // the video queue reads the same tables through the MM hub
+@@ -269,6 +272,12 @@ struct N48nBackend {
+ 	static uint32_t submit(void *context, uint32_t queue, const N48N::Ib *ibs, uint32_t count, uint32_t sequence) {
+ 		RDNA4Compute &c = of(context);
+ 		RDNA4Compute::N48nState &s = me(context);
++		if (c.n48nPooled) {
++			(void)c.gcEnsureAwake(0xfffffff4u);   // the context registers below are the GC's
++			if (!c.n48nBind(&s))
++				return N48N::kNoResources;
++			s.lastUse = mach_absolute_time();
++		}
+ 		if (queue == N48N::kQueueVcn) {   // the video queue (src/vcn.cpp): its own fence dword in the client's page
+ 			const uint32_t r = c.vcnSubmit(s.vmid, ibs, count, c.poolMc(static_cast<uint32_t>(s.fencePage) + 8), sequence);
+ 			if (r == N48N::kSuccess)
+@@ -344,10 +353,12 @@ struct N48nBackend {
+ 		return N48N::kSuccess;
+ 	}
+ 	static uint32_t finished(void *context, uint32_t queue) {
+-		const uint32_t f = *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + 8 * queue);   // (gfx +0, video +8, JPEG +16)
++		uint32_t f = *of(context).poolDw(static_cast<uint32_t>(me(context).fencePage) + 8 * queue);   // (gfx +0, video +8, JPEG +16)
+ 		// JPEG: the client's last job counts once the kext's own fence after it is in too (jpegIdle: the queue's one slot is free).
+ 		if (queue == N48N::kQueueJpeg && f == me(context).jpegSequence && !of(context).jpegIdle())
+-			return f - 1;
++			f = f - 1;   // the client's view: still running
++		if (of(context).n48nPooled)
++			of(context).n48nIdleRelease(&me(context));   // all queues quiet: the address space goes back to the pool
+ 		return f;
+ 	}
+ 	static bool jpeg(void *context) { return of(context).jpegReady; }
+@@ -588,8 +599,122 @@ void RDNA4Compute::n48nKeep() {
+ 	}
+ }
+ 
++// rdna4-n48n-pooled: the session's address space is lent from the pool only while it has work. Idle sessions give
++// theirs back and take one again at the next submission; the page tables stay where they are either way.
++bool RDNA4Compute::n48nIdle(N48nState *s) {
++	if (!s->vmid)
++		return true;
++	if (s->scanTaken || s->ringUseCount)
++		return false;
++	if (*poolDw(static_cast<uint32_t>(s->fencePage)) != s->ringSequence ||
++	    *poolDw(static_cast<uint32_t>(s->fencePage) + 8) != s->vcnSequence ||
++	    *poolDw(static_cast<uint32_t>(s->fencePage) + 16) != s->jpegSequence)
++		return false;
++	if (jpegReady && !jpegIdle())
++		return false;
++	return s->client.settle() != N48N::kBusy;   // a lost queue is not going to finish either: it can be lent on
++}
++
++void RDNA4Compute::n48nUnbind(N48nState *s) {
++	if (!s->vmid)
++		return;
++	uint32_t vmid = s->vmid;
++	if (vmShared == 2) {
++		// A pin of the runtime's pool: give it back, unless something of the session is still in flight.
++		uint32_t first = 0;
++		if (!vmPool.forget(reinterpret_cast<uintptr_t>(s), false, first))
++			return;
++		if (first)
++			vmid = first;
++	} else {
++		vmidUsed[vmid] = false;
++	}
++	(void)vmInvalidate(vmid, "n48n pooled unbind");
++	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + vmid - 1) }, 0);   // the context goes off before the next owner's goes on
++	if (vcnReady)
++		(void)mmHubContextSet(vmid, 0);
++	s->vmid = 0;
++	s->client.bind(0);
++}
++
++bool RDNA4Compute::n48nBind(N48nState *s) {
++	if (s->vmid)
++		return true;
++	const uint64_t root = s->client.root();
++	uint32_t vmid = 0;
++	Vmid::Grant grant {};
++	if (vmShared == 2) {
++		// One of the runtime's 1..15, pinned only for this burst: the idle release above gives it back, so a session
++		// between two jobs holds nothing. pin() never takes one that is pinned or has work in flight.
++		if (vmPool.pin(reinterpret_cast<uintptr_t>(s), root, 0, grant) != Vmid::Result::Ok)
++			return false;
++		vmid = grant.vmid;
++	} else {
++	vmid = 8;
++	for (; vmid <= 15 && vmidUsed[vmid]; vmid++) {}
++	if (vmid > 15) {
++		// All lent: take one from the idlest session that has no work in flight. It takes one again at its next submission.
++		N48nState *victim = nullptr;
++		uint64_t oldest = ~0ull;
++		for (N48nState *o : n48n) {
++			if (!o || o == s || !o->vmid || !n48nIdle(o))
++				continue;
++			if (o->lastUse < oldest) {
++				oldest = o->lastUse;
++				victim = o;
++			}
++		}
++		if (!victim)
++			return false;
++		vmid = victim->vmid;
++		n48nUnbind(victim);
++	}
++	}
++	RtClient context {};
++	context.vmid = vmid;
++	context.rootPhys = root;
++	if (!vmContextInit(context)) {
++		if (vmShared == 2) {
++			uint32_t first = 0;
++			(void)vmPool.forget(reinterpret_cast<uintptr_t>(s), true, first);
++		}
++		return false;
++	}
++	if (vcnReady)
++		(void)mmHubContextSet(vmid, context.rootPhys);   // the video queue's view of the same address space
++	if (((rdGc(GcL2FaultStatusLo) >> 20) & 0xf) == vmid)
++		gcFaultClear();   // a fault the previous owner left latched would read as this client's
++	if (!vmInvalidate(vmid, "n48n pooled bind")) {
++		if (vmShared == 2) {
++			uint32_t first = 0;
++			(void)vmPool.forget(reinterpret_cast<uintptr_t>(s), true, first);
++		}
++		return false;
++	}
++	if (vmShared == 2) {
++		if (!vmPool.flushComplete(reinterpret_cast<uintptr_t>(s), vmid, grant.flushSeq)) {
++			uint32_t first = 0;
++			(void)vmPool.forget(reinterpret_cast<uintptr_t>(s), true, first);
++			return false;
++		}
++	} else {
++		vmidUsed[vmid] = true;
++	}
++	s->vmid = vmid;
++	s->client.bind(vmid);
++	s->lastUse = mach_absolute_time();
++	return true;
++}
++
++void RDNA4Compute::n48nIdleRelease(N48nState *s) {
++	if (n48nPooled && s->vmid && n48nIdle(s))
++		n48nUnbind(s);
++}
++
+ // The session's address space back: to the pool it was pinned from (rdna4-vmshared=2), else free for the runtime's clients. With rtLock.
+ void RDNA4Compute::n48nReleaseVmid(N48nState *s) {
++	if (!s->vmid)
++		return;
+ 	if (vmShared == 2) {
+ 		uint32_t first = 0;
+ 		vmPool.forget(reinterpret_cast<uintptr_t>(s), true, first);
+@@ -627,8 +752,10 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
+ 	if (!s)
+ 		return kIOReturnNoMemory;
+ 	bzero(s, sizeof(*s));
+-	uint32_t vmid = 8;
+-	if (vmShared == 2) {
++	uint32_t vmid = 0;
++	if (n48nPooled) {
++		// Nothing yet: the first submission lends it one (n48nBind), and an idle session gives it back.
++	} else if (vmShared == 2) {
+ 		// The runtime hands address spaces out per job from its pool (vmPool, the default): one pinned for the session, never stolen,
+ 		// given back at close (n48nReleaseVmid). Refused before, which left Vulkan shut on the accelerated desktop (2026-11-21).
+ 		Vmid::Grant grant;
+@@ -640,6 +767,7 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
+ 		vmid = grant.vmid;
+ 	} else {
+ 		// An address space no client of the runtime holds, picked as rtOpenShared picks: 8 when none is open.
++		vmid = 8;
+ 		for (; vmid <= 15 && vmidUsed[vmid]; vmid++) {}
+ 		if (vmid > 15) {
+ 			IOFree(s, sizeof(*s));
+@@ -650,11 +778,12 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
+ 	s->compute = this;
+ 	s->owner = owner;
+ 	s->vmid = vmid;
++	s->lastUse = mach_absolute_time();
+ 	RtClient context {};
+ 	context.vmid = vmid;
+ 	const uint32_t gc = (static_cast<uint32_t>(sv.gcMajor) << 16) | (static_cast<uint32_t>(sv.gcMinor) << 8) | sv.gcRev;
+ 	if (!heap.alloc(kPage, s->fencePage) || !s->client.open(N48nBackend::make(s), vmid, kBuild, gc) ||
+-	    !(context.rootPhys = s->client.root()) || !vmContextInit(context)) {
++	    !(context.rootPhys = s->client.root()) || (vmid && !vmContextInit(context))) {
+ 		VLOG("open failed: %s", s->client.root() ? "the address space's registers did not take" : "no page for the table");
+ 		s->client.close();
+ 		if (s->fencePage)
+@@ -664,14 +793,14 @@ IOReturn RDNA4Compute::n48nOpen(const void *owner) {
+ 		return kIOReturnNoMemory;
+ 	}
+ 	N48nBackend::zero(*this, s->fencePage, kPage);
+-	if (vcnReady)
++	if (vmid && vcnReady)
+ 		(void)mmHubContextSet(vmid, s->client.root());   // the video queue's view of the same address space
+ 	N48nBackend::flush(s);
+ 	n48n[slot] = s;
+-	if (vmShared != 2)
++	if (vmShared != 2 && vmid)
+ 		vmidUsed[vmid] = true;
+-	VLOG("client %u open: address space %u, table root at physical 0x%llx; %llu MiB of VRAM behind the BAR, %llu MiB past it",
+-	     slot, vmid, s->client.root(), heap.size() >> 20, devHeap.size() >> 20);
++	VLOG("client %u open: address space %u%s, table root at physical 0x%llx; %llu MiB of VRAM behind the BAR, %llu MiB past it",
++	     slot, vmid, vmid ? "" : " (unbound, rdna4-n48n-pooled)", s->client.root(), heap.size() >> 20, devHeap.size() >> 20);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -708,11 +837,14 @@ void RDNA4Compute::n48nClose(const void *owner) {
+ 	if (left != N48N::kSuccess)
+ 		VLOG("client closes with work that did not finish");
+ 	n48nRingDwords -= s->ringDwords;
+-	wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + s->vmid - 1) }, 0);   // the context goes off before its table does
+-	if (vcnReady)
+-		(void)mmHubContextSet(s->vmid, 0);
++	const uint32_t vmid = s->vmid;
++	if (vmid) {
++		wr(IpDiscovery::HwGc, Reg { 0, static_cast<uint16_t>(GcCtx1Cntl.dword + vmid - 1) }, 0);   // the context goes off before its table does
++		if (vcnReady)
++			(void)mmHubContextSet(vmid, 0);
++	}
+ 	n48nReleaseVmid(s);
+-	if (((rdGc(GcL2FaultStatusLo) >> 20) & 0xf) == s->vmid)
++	if (vmid && ((rdGc(GcL2FaultStatusLo) >> 20) & 0xf) == vmid)
+ 		gcFaultClear();                // a fault of this client's left in the hub would hide the next client's (vmJobFaulted)
+ 	if (s->copyTestPage)
+ 		heap.free(s->copyTestPage);
+@@ -743,6 +875,23 @@ void RDNA4Compute::n48nResume() {
+ 			continue;
+ 		s->ringDwords = 0;
+ 		s->ringUseCount = 0;
++		*poolDw(static_cast<uint32_t>(s->fencePage)) = s->ringSequence;
++		*poolDw(static_cast<uint32_t>(s->fencePage) + 8) = s->vcnSequence;
++		*poolDw(static_cast<uint32_t>(s->fencePage) + 16) = s->jpegSequence;
++		if (n48nPooled) {           // unbound at the sleep or not, it takes an address space at its next submission
++			if (s->vmid) {
++				if (vmShared == 2) {
++					uint32_t first = 0;
++					(void)vmPool.forget(reinterpret_cast<uintptr_t>(s), true, first);
++				} else {
++					vmidUsed[s->vmid] = false;
++				}
++			}
++			s->vmid = 0;
++			s->client.bind(0);
++			VLOG("client kept across the sleep: no address space bound (rdna4-n48n-pooled)");
++			continue;
++		}
+ 		Vmid::Grant grant;           // only kept with rdna4-vmshared=2 (sleepSaveLocked)
+ 		bool ok = vmPool.pin(reinterpret_cast<uintptr_t>(s), reinterpret_cast<uintptr_t>(s), 0, grant) == Vmid::Result::Ok;
+ 		if (ok)
+@@ -757,9 +906,6 @@ void RDNA4Compute::n48nResume() {
+ 			s = nullptr;
+ 			continue;
+ 		}
+-		*poolDw(static_cast<uint32_t>(s->fencePage)) = s->ringSequence;
+-		*poolDw(static_cast<uint32_t>(s->fencePage) + 8) = s->vcnSequence;
+-		*poolDw(static_cast<uint32_t>(s->fencePage) + 16) = s->jpegSequence;
+ 		if (vcnReady)
+ 			(void)mmHubContextSet(s->vmid, s->client.root());
+ 		N48nBackend::flush(s);
+@@ -884,6 +1030,12 @@ IOReturn RDNA4Compute::n48nMemory(const void *owner, uint32_t handle, IOMemoryDe
+ IOReturn RDNA4Compute::n48nCopyTest(N48nState &s, uint64_t source, uint64_t destination, uint64_t bytes) {
+ 	if (!bytes || bytes > RDNA4_VULKAN_COPY_TEST_MAX || ((source | destination | bytes) & (kPage - 1)))
+ 		return kIOReturnBadArgument;
++	if (n48nPooled) {
++		(void)gcEnsureAwake(0xfffffff4u);
++		if (!n48nBind(&s))
++			return kIOReturnNoResources;
++	}
++	s.lastUse = mach_absolute_time();
+ 	// An address that is not mapped would stop the copy engine for the rest of the boot: look first.
+ 	const uint64_t root = s.client.root(), low48 = (1ull << N48N::kVaBits) - 1;
+ 	for (uint64_t at = 0; at < bytes; at += kPage) {

@@ -1,0 +1,40 @@
+diff --git a/src/klog.cpp b/src/klog.cpp
+index ce2d7e3..38b25be 100644
+--- a/src/klog.cpp
++++ b/src/klog.cpp
+@@ -23,7 +23,7 @@ char gRing[kRdna4LogRing];
+ size_t gWritten;
+ IOSimpleLock *gLock;
+ 
+-void append(const char *s, size_t n)
++__attribute__((unused)) void append(const char *s, size_t n)
+ {
+ 	if (!gLock)
+ 		return;
+@@ -151,22 +151,10 @@ bool rdna4Root()
+ 
+ void rdna4Log(const char *fmt, ...)
+ {
+-	char line[512];
+-	va_list ap;
+-	int n;
+-
+-	va_start(ap, fmt);
+-	n = vsnprintf(line, sizeof(line), fmt, ap);
+-	va_end(ap);
+-
+-	if (n < 0)
+-		return;
+-
+-	if (static_cast<size_t>(n) >= sizeof(line))
+-		n = sizeof(line) - 1;
+-
+-	IOLog("%s", line);
+-	append(line, static_cast<size_t>(n));
++	// Retired for the stable build: the driver keeps its silence. Nothing is
++	// formatted, nothing reaches IOLog, the ring stays empty; the sysctl and
++	// its reader are gone with it.
++	(void)fmt;
+ }
+ 
+ void rdna4LogInit()
